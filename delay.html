@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trunk Gain VR 遅延×ゲイン版（試作 v0.6）</title>
+<style>
+  :root { --bg:#f7f7f5; --fg:#1f2937; --muted:#6b7280; --line:#d1d5db; --accent:#1d4ed8; }
+  body { margin:0; font-family: system-ui, "Noto Sans JP", sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:760px; margin:0 auto; padding:20px 16px 60px; }
+  h1 { font-size:1.3rem; margin:0 0 4px; }
+  p, li { line-height:1.7; font-size:.95rem; }
+  .muted { color:var(--muted); font-size:.85rem; }
+  fieldset { border:1px solid var(--line); border-radius:8px; margin:14px 0; padding:10px 14px; }
+  legend { font-weight:700; font-size:.9rem; }
+  label { display:block; margin:6px 0; font-size:.9rem; }
+  input[type=text], input[type=number], select { width:100%; max-width:420px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font-size:.95rem; box-sizing:border-box; }
+  input[type=checkbox] { transform:scale(1.2); margin-right:6px; }
+  button { padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:1rem; margin:6px 6px 6px 0; cursor:pointer; }
+  button.secondary { background:#374151; }
+  button.small { padding:6px 12px; font-size:.85rem; }
+  #status { white-space:pre-line; background:#fff; border:1px solid var(--line); border-radius:8px; padding:10px; font-size:.85rem; min-height:3em; }
+  #order { background:#fff; border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:.85rem; overflow-wrap:anywhere; }
+  #preview { width:100%; height:300px; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#ddd; margin:10px 0; }
+  #preview canvas { width:100% !important; height:100% !important; display:block; }
+  #sim { width:100%; }
+  .manualonly { display:none; }
+</style>
+<script>
+window.addEventListener('error', e => { const el=document.getElementById('status'); if(el) el.textContent='エラー：'+(e.message||e.type)+'（'+(e.filename||'').split('/').pop()+':'+(e.lineno||'')+'）'; }, true);
+window.addEventListener('unhandledrejection', e => { const el=document.getElementById('status'); if(el) el.textContent='エラー：'+(e.reason && e.reason.message || e.reason); });
+</script>
+</head>
+<body>
+<main>
+  <h1>体幹前屈VR　遅延×ゲイン版（試作 v0.6）</h1>
+  <p class="muted">1回の前屈を1試行とし、試行ごとにゲインと遅延を変えます。体が止まった瞬間に画面を消します。参加者の視点そのものには、ゲインも遅延もかけません。</p>
+  <fieldset><legend>参加者</legend>
+    <label>参加者ID（試行の順序はIDから決まります）<input id="pid" type="text" value="P001"></label>
+    <label>大転子の高さ（cm、床から。入力を推奨）<input id="troch" type="number" step="0.5" placeholder="例：88"></label>
+    <label>股関節の高さ比（大転子高が未入力のときだけ使用）<input id="hipr" type="number" step="0.01" value="0.52"></label>
+  </fieldset>
+  <fieldset><legend>条件</legend>
+    <label>ゲイン（カンマ区切り）<input id="gains" type="text" value="0.87,1.0,1.15"></label>
+    <label>1ブロック内の各ゲインの回数（遅延ごと）<input id="greps" type="text" value="2,1,2"></label>
+    <label>追加遅延 ms（カンマ区切り、0～1000）<input id="delays" type="text" value="0,100,200,400"></label>
+    <label>ブロック数 <input id="blocks" type="number" min="1" max="10" value="4"></label>
+    <label>画面なし試行（半ブロックごと）<input id="nv" type="number" min="0" max="5" value="1"></label>
+    <label>学習の回数 <input id="nlearn" type="number" min="0" max="30" value="10"></label>
+    <label>休憩後の再学習の回数 <input id="nrelearn" type="number" min="0" max="5" value="2"></label>
+    <div id="order"></div>
+    <details><summary class="muted">試行の順序を表示（実験者用。参加者には見せない）</summary><div id="orderfull" class="muted"></div></details>
+  </fieldset>
+  <fieldset><legend>判定の基準</legend>
+    <label>目標角度（°）<input id="target" type="number" value="50"></label>
+    <label>停止とみなす角速度（°/秒未満）<input id="vstop" type="number" step="0.5" value="5"></label>
+    <label>前屈時間の下限（秒）<input id="tmin" type="number" step="0.1" value="1.5"></label>
+    <label>前屈時間の上限（秒）<input id="tmax" type="number" step="0.1" value="4"></label>
+    <label>警告を出す角度（°）<input id="amax" type="number" value="70"></label>
+    <label>1試行あたりのやり直しの上限（回）<input id="maxredo" type="number" min="0" max="5" value="2"></label>
+  </fieldset>
+  <fieldset><legend>表示</legend>
+    <label><input id="plain" type="checkbox" checked>周囲を無地にする（床や壁の見え方から本当の傾きがわかるのを防ぐ）</label>
+    <label>モニターの位置（0＝正面、大きいほど下）<input id="mon" type="number" step="0.05" value="0.15"></label>
+  </fieldset>
+  <button id="enter">VRを開始</button>
+  <button id="simrun" class="secondary">試運転（VRなし・自動）</button>
+  <div id="status">プログラムを読み込み中です…（この表示が変わらない場合は、部品の読み込みに失敗しています）</div>
+  <div id="preview"></div>
+  <fieldset><legend>記録</legend>
+    <button id="dl2" class="small">試行のまとめをCSVで保存</button>
+    <button id="dl" class="secondary small">全フレームをCSVで保存</button>
+    <label>この端末に保存された記録 <select id="saved"></select></label>
+    <button id="restore" class="secondary small">選んだ記録を読み込む</button>
+    <div id="result" class="muted" style="white-space:pre-line"></div>
+  </fieldset>
+  <fieldset><legend>操作方法（右コントローラー）</legend>
+    <ul>
+      <li><b>Aボタン</b>：直立姿勢の基準をとる。各セットの前に必ず押す</li>
+      <li><b>トリガー</b>：セットを開始する／一時停止から再開する</li>
+      <li><b>Bボタン</b>：一時停止。実施中の試行は無効になり、後でやり直す</li>
+    </ul>
+    <p class="muted">セットの流れ：3回うなずく → 試行（自動で進行）→ 3回うなずく → 休憩。<br>
+    1試行の流れ：直立で静止 → 高い音で前屈 → 止まると画面が消える → 1秒保持 → 低い音で戻る。<br>
+    前屈角度は頭の位置からの推定値です。主解析にはCometaのIMUの角度を使ってください。設定した遅延には、装置自体の遅延は含まれません。</p>
+  </fieldset>
+</main>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+const APP = 'delay-v0.6';
+const $ = id => document.getElementById(id);
+const status = m => { $('status').textContent = m; };
+
+// ---------- plan ----------
+function hashStr(s) { let h = 2166136261 >>> 0; for (const c of s) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; } return h; }
+function mulberry32(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const parseList = s => s.split(',').map(v => parseFloat(v.trim())).filter(v => !isNaN(v));
+
+const num = (id, d) => { const v = parseFloat($(id).value); return isNaN(v) ? d : v; };
+function readCfg() {
+  return { pid: $('pid').value.trim().replace(/[,\n"]/g, '_') || 'NA', gains: parseList($('gains').value), greps: parseList($('greps').value).map(Math.round),
+    delays: parseList($('delays').value), blocks: num('blocks', 4), nv: num('nv', 1), nlearn: num('nlearn', 10), nrelearn: num('nrelearn', 2),
+    target: num('target', 50), vstop: num('vstop', 5), tmin: num('tmin', 1.5), tmax: num('tmax', 4), amax: num('amax', 70), maxredo: num('maxredo', 2),
+    plain: $('plain').checked, mon: num('mon', .15), troch: num('troch', 0), hipr: num('hipr', .52) };
+}
+function checkCfg(c) {
+  if (!c.gains.length || c.gains.some(g => g <= 0)) return 'ゲインを正しく入力してください。';
+  if (c.greps.length !== c.gains.length || c.greps.some(n => n < 0)) return 'ゲインの数と「回数」の数を同じにしてください。';
+  if (!c.delays.length || c.delays.some(d => d < 0 || d > 1000)) return '遅延は0～1000 msで入力してください。';
+  if (!c.greps.some(n => n > 0) || c.blocks < 1) return '試行がありません。';
+  if (!(c.target > 20 && c.target < c.amax)) return '目標角度は20°より大きく、警告角度より小さくしてください。';
+  return '';
+}
+function buildPlan(c) {
+  const rnd = mulberry32(hashStr('trunkgain-delay|' + c.pid));
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const key = t => t.vision ? t.gain + '/' + t.delay : 'nv';
+  const T = (kind, gain, delay, vision) => ({ kind, gain, delay, vision, redo: 0 });
+  const segs = [{ kind: 'learn', trials: [...Array.from({ length: c.nlearn }, () => T('learn', 1, 0, true)), T('check', 1, 0, true), T('check', 1, 0, true)] }];
+  let id = 0;
+  for (let b = 0; b < c.blocks; b++) {
+    const base = []; c.delays.forEach(d => c.gains.forEach((g, i) => { for (let r = 0; r < c.greps[i]; r++) base.push([g, d]); }));
+    let halves;
+    for (let tries = 0; tries < 500; tries++) {
+      const all = shuffle(base.map(([g, d]) => T('test', g, d, true))), m = Math.ceil(all.length / 2);
+      halves = [all.slice(0, m), all.slice(m)].map(h => { for (let k = 0; k < c.nv; k++) h.push(T('test', 1, 0, false)); return shuffle(h); });
+      if (halves.every(h => h.every((t, i) => !i || key(t) !== key(h[i - 1])))) break;      // no identical condition twice in a row
+    }
+    halves.forEach((h, k) => { if (!h.length) return; h.forEach(t => { t.id = ++id; t.block = b + 1; });
+      const re = segs.length > 1 ? Array.from({ length: c.nrelearn }, () => T('relearn', 1, 0, true)) : [];
+      segs.push({ kind: 'test', block: b + 1, half: k + 1, trials: [...re, ...h] }); });
+  }
+  return segs;
+}
+function showPlan() {
+  const c = readCfg(), e = checkCfg(c); if (e) { $('order').textContent = e; $('orderfull').textContent = ''; return; }
+  const s = buildPlan(c), tests = s.flatMap(x => x.trials).filter(t => t.kind === 'test'), all = s.reduce((n, x) => n + x.trials.length, 0);
+  $('order').textContent = `本試行 ${tests.length}回（画面あり${tests.filter(t => t.vision).length}・画面なし${tests.filter(t => !t.vision).length}）、学習などを含む前屈は計 ${all}回（やり直しを除く）、${s.length}セット`;
+  $('orderfull').textContent = tests.map(t => t.vision ? `${t.id}:${t.gain}/${t.delay}ms` : `${t.id}:画面なし`).join('　');
+}
+['pid','gains','greps','delays','blocks','nv','nlearn','nrelearn','target','amax'].forEach(i => $(i).addEventListener('input', showPlan));
+
+// ---------- scene ----------
+const PV = $('preview');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(PV.clientWidth || 760, PV.clientHeight || 300);
+renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType('local-floor');
+PV.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0xbdbdbd);
+const camera = new THREE.PerspectiveCamera(50, (PV.clientWidth || 760) / (PV.clientHeight || 300), 0.05, 50);
+camera.position.set(0, 1.6, 0); scene.add(camera);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x888888, 1.2));
+const room = new THREE.Group(); scene.add(room);
+{ const f = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.MeshStandardMaterial({ color: 0xbfb8aa })); f.rotation.x = -Math.PI / 2; room.add(f);
+  const g = new THREE.GridHelper(8, 16, 0x8b8578, 0xa39d90); g.position.y = .002; room.add(g);
+  const w = new THREE.Mesh(new THREE.PlaneGeometry(8, 3), new THREE.MeshStandardMaterial({ color: 0xf2f0eb })); w.position.set(0, 1.5, -2.5); room.add(w); }
+const CW = 1024, CH = 800;
+const cv = document.createElement('canvas'); cv.width = CW; cv.height = CH;
+const ctx = cv.getContext('2d');
+const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+const monitor = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.50), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false }));
+monitor.renderOrder = 10; camera.add(monitor);
+function applyDisplay() { room.visible = !$('plain').checked; monitor.position.set(0, renderer.xr.isPresenting ? -num('mon', .15) : 0, -0.75); }
+['plain', 'mon'].forEach(i => $(i).addEventListener('input', applyDisplay));
+
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function panel() {
+  ctx.clearRect(0, 0, CW, CH);
+  ctx.fillStyle = 'rgba(250,250,248,0.96)'; roundRect(8, 8, CW - 16, CH - 16, 28); ctx.fill();
+  ctx.strokeStyle = '#9ca3af'; ctx.lineWidth = 4; ctx.stroke();
+}
+// wrap text to a width; returns lines
+function wrap(text, maxW) {
+  const out = []; let line = '';
+  for (const ch of text) { if (ctx.measureText(line + ch).width > maxW && line) { out.push(line); line = ch; } else line += ch; }
+  if (line) out.push(line); return out;
+}
+function drawFigure(cx, cy, deg, s) {
+  const hipX = cx - 40 * s, hipY = cy + 10 * s, legL = 200 * s, trunkL = 190 * s, headR = 30 * s;
+  ctx.strokeStyle = '#9ca3af'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(cx - 190 * s, hipY + legL + 8); ctx.lineTo(cx + 200 * s, hipY + legL + 8); ctx.stroke();
+  ctx.strokeStyle = 'rgba(107,114,128,0.35)'; ctx.lineWidth = 14 * s; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(hipX, hipY); ctx.lineTo(hipX, hipY - trunkL); ctx.stroke();
+  ctx.strokeStyle = '#4b5563'; ctx.lineWidth = 16 * s;
+  ctx.beginPath(); ctx.moveTo(hipX, hipY); ctx.lineTo(hipX, hipY + legL); ctx.lineTo(hipX + 30 * s, hipY + legL); ctx.stroke();
+  const a = THREE.MathUtils.degToRad(deg);
+  const sx = hipX + Math.sin(a) * trunkL, sy = hipY - Math.cos(a) * trunkL;
+  ctx.strokeStyle = '#1d4ed8'; ctx.lineWidth = 18 * s;
+  ctx.beginPath(); ctx.moveTo(hipX, hipY); ctx.lineTo(sx, sy); ctx.stroke();
+  ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 10 * s;
+  const shx = hipX + Math.sin(a) * trunkL * 0.85, shy = hipY - Math.cos(a) * trunkL * 0.85;
+  ctx.beginPath(); ctx.moveTo(shx, shy); ctx.lineTo(shx + 10 * s, shy + 150 * s); ctx.stroke();
+  const hx = hipX + Math.sin(a) * (trunkL + headR + 6 * s), hy = hipY - Math.cos(a) * (trunkL + headR + 6 * s);
+  ctx.fillStyle = '#1d4ed8'; ctx.beginPath(); ctx.arc(hx, hy, headR, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.arc(hipX, hipY, 9 * s, 0, Math.PI * 2); ctx.fill();
+}
+
+let lastDraw = '';
+function screen(title, body, cue) {
+  const k = title + '|' + body.join('|') + '|' + cue; if (k === lastDraw) return; lastDraw = k;
+  panel(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#1d4ed8'; ctx.font = 'bold 60px sans-serif'; ctx.fillText(title, CW / 2, 110);
+  ctx.fillStyle = '#111827'; ctx.font = '42px sans-serif';
+  body.flatMap(b => wrap(b, CW - 140)).forEach((l, i) => ctx.fillText(l, CW / 2, 230 + i * 66));
+  if (cue) { ctx.fillStyle = '#fef3c7'; roundRect(CW / 2 - 400, CH - 150, 800, 100, 24); ctx.fill(); ctx.fillStyle = '#111827'; ctx.font = 'bold 44px sans-serif'; ctx.fillText(cue, CW / 2, CH - 100); }
+  tex.needsUpdate = true;
+}
+// Same blank panel for "no vision" and "after stop": a cross and an optional short message
+function blank(msg = '') {
+  const k = 'blank' + msg; if (k === lastDraw) return; lastDraw = k;
+  panel(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#374151';
+  ctx.font = 'bold 90px sans-serif'; ctx.fillText('＋', CW / 2, CH / 2);
+  if (msg) { ctx.font = 'bold 44px sans-serif'; ctx.fillText(msg, CW / 2, CH - 110); }
+  tex.needsUpdate = true;
+}
+function posture(deg, targetDeg) {
+  lastDraw = ''; panel(); const s = 1.35, cx = CW / 2, cy = 400;
+  if (targetDeg != null) {
+    const hx = cx - 40 * s, hy = cy + 10 * s, a = THREE.MathUtils.degToRad(targetDeg), L = 290 * s;
+    ctx.strokeStyle = '#d97706'; ctx.lineWidth = 10; ctx.setLineDash([26, 18]); ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx + Math.sin(a) * L, hy - Math.cos(a) * L); ctx.stroke(); ctx.setLineDash([]);
+  }
+  drawFigure(cx, cy, deg, s); tex.needsUpdate = true;
+}
+
+// ---------- sound ----------
+let AC = null;
+function beep(freq, dur = .15, n = 1) {
+  if (!AC || SIM) return;
+  for (let i = 0; i < n; i++) { const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime + i * dur * 1.6; o.frequency.value = freq; g.gain.setValueAtTime(.25, t); g.gain.setValueAtTime(0, t + dur); o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + .02); }
+}
+
+// ---------- state ----------
+// intro -> sync -> ready -> move -> hold -> return -> (ready ...) -> syncEnd -> intro ... -> done ; pause from anywhere
+let CFG = readCfg(), segs = [], segI = 0, queue = [], tr = null, st = 'idle', stT = 0, calib = null, SIM = null, clock = 0;
+let hist = [], est = 0, vel = 0, disp = null, uprightSince = 0, readyWait = 1, note = '', t0 = 0, sid = '', META = '', nDone = 0, nTests = 0;
+let LOG = [], TR = [], logFlushed = 0;
+const HEAD = ['t_ms','utc','event','state','set_no','trial_id','kind','gain','delay_ms','vision','est_deg','vel_deg_s','shown_deg','head_x_m','head_y_m','head_z_m','head_pitch_deg'];
+const TCOL = ['pid','order','set_no','block','trial_id','kind','gain','delay_ms','vision','redo_no','valid','reason','cue_ms','onset_ms','stop_ms','blank_ms','move_s','peak_vel','est_stop','shown_stop','est_final','final_n','max_est'];
+const f2 = (v, d = 2) => v == null || isNaN(v) ? '' : v.toFixed(d);
+let pose = { x: 0, y: 1.6, z: 0, pitch: 0, yaw: 0 };
+function log(event) {
+  const t = tr || {};
+  LOG.push([f2(clock - t0, 1), event === 'frame' ? '' : new Date().toISOString(), event, st, segI + 1, t.id ?? '', t.kind ?? '', t.gain ?? '', t.delay ?? '', t.vision == null ? '' : +t.vision,
+    f2(est), f2(vel), f2(disp), f2(pose.x, 4), f2(pose.y, 4), f2(pose.z, 4), f2(pose.pitch)].join(','));
+}
+function go(s) { st = s; stT = clock; log('state_' + s); }
+const since = () => (clock - stT) / 1000;
+
+// ---------- angle ----------
+function calibrate() {
+  const hipY = CFG.troch > 0 ? CFG.troch / 100 : CFG.hipr * (pose.y + .11);
+  calib = { x: pose.x, z: pose.z, hipY, fx: -Math.sin(pose.yaw), fz: -Math.cos(pose.yaw) }; hist = []; log('calibrate_hipY=' + hipY.toFixed(3));
+}
+function updateAngle() {
+  if (!calib) { est = vel = 0; return; }
+  const d = (pose.x - calib.x) * calib.fx + (pose.z - calib.z) * calib.fz;
+  est = Math.max(0, THREE.MathUtils.radToDeg(Math.atan2(Math.max(0, d), pose.y - calib.hipY)));
+  hist.push([clock, est]); while (hist.length > 2 && hist[0][0] < clock - 1300) hist.shift();
+  // speed = regression slope over the last 100 ms
+  let n = 0, mt = 0, my = 0; for (let i = hist.length - 1; i >= 0 && hist[i][0] >= clock - 100; i--) { n++; mt += hist[i][0]; my += hist[i][1]; }
+  if (n < 3 || clock - hist[hist.length - n][0] < 60) { vel = NaN; return; }   // too few samples (dropped frames): never treat as a stop
+  mt /= n; my /= n; let a = 0, b = 0; for (let i = hist.length - n; i < hist.length; i++) { const u = hist[i][0] - mt; a += u * (hist[i][1] - my); b += u * u; }
+  vel = b ? a / b * 1000 : 0;
+}
+function angleAt(t) {   // linear interpolation in the history buffer
+  if (!hist.length || t <= hist[0][0]) return hist.length ? hist[0][1] : 0;
+  for (let i = hist.length - 1; i > 0; i--) if (hist[i - 1][0] <= t) { const [t1, a1] = hist[i - 1], [t2, a2] = hist[i]; return t2 === t1 ? a2 : a1 + (a2 - a1) * Math.min(1, (t - t1) / (t2 - t1)); }
+  return hist[0][1];
+}
+
+// ---------- trial flow ----------
+const learning = () => tr && (tr.kind === 'learn' || tr.kind === 'relearn');
+function nextTrial() {
+  tr = null;
+  if (!queue.length) { go('syncEnd'); return; }
+  tr = { ...queue.shift(), cue: null, onset: null, stop: null, blankT: null, reason: '', peakV: 0, maxE: 0, sum: 0, n: 0 };
+  uprightSince = null; readyWait = 1 + Math.random() * .7; note = ''; go('ready');
+}
+function invalid(r) { if (tr && !tr.reason) tr.reason = r; }
+function finishTrial() {
+  const t = tr, rel = v => v == null ? '' : (v - t0).toFixed(1), ok = !t.reason;
+  TR.push([CFG.pid, TR.length + 1, segI + 1, t.block ?? '', t.id ?? '', t.kind, t.gain, t.delay, +t.vision, t.redo, +ok, t.reason, rel(t.cue), rel(t.onset), rel(t.stop), rel(t.blankT),
+    t.stop && t.onset ? ((t.stop - t.onset) / 1000).toFixed(3) : '', f2(t.peakV, 1), f2(t.estStop), f2(t.dispStop), t.n ? (t.sum / t.n).toFixed(2) : '', t.n, f2(t.maxE, 1)]);
+  log('trial_end');
+  const again = !ok && t.kind === 'test' && t.redo < CFG.maxredo;
+  if (again) queue.push({ kind: t.kind, gain: t.gain, delay: t.delay, vision: t.vision, id: t.id, block: t.block, redo: t.redo + 1 });
+  else if (t.kind === 'test') nDone++;
+  flush();
+}
+function pause() { invalid('paused'); if (tr) finishTrial(); tr = null; go('pause'); }
+function openSet() { queue = segs[segI].trials.slice(); tr = null; calib = null; go('intro'); }
+
+function step(btn) {      // called once per frame; btn = {A,B,T} edge-triggered
+  updateAngle(); disp = null;
+  const active = ['ready', 'move', 'hold', 'return'].includes(st);
+  if (btn.B && (active || st === 'sync')) { pause(); return; }
+  if (active && est >= CFG.amax && st !== 'return') { beep(1400, .12, 5); invalid('over_limit'); note = '深すぎます。ゆっくり戻ってください'; go('return'); }
+  if (btn.A && (st === 'intro' || st === 'pause')) calibrate();
+  switch (st) {
+    case 'intro': if (btn.T && calib) go('sync'); break;
+    case 'pause': if (btn.T && calib) nextTrial(); break;
+    case 'sync': if (since() > 6) nextTrial(); break;
+    case 'syncEnd': if (since() > 6) { if (segI < segs.length - 1) { segI++; openSet(); } else { go('done'); flush(); showResult(); } } break;
+    case 'ready':
+      if (est < 6 && Math.abs(vel) < 5) { uprightSince ??= clock; if ((clock - uprightSince) / 1000 > readyWait) { tr.cue = clock; beep(880); go('move'); } } else uprightSince = null;
+      break;
+    case 'move': {
+      if (tr.onset == null && est > 5) { tr.onset = clock; log('onset'); }
+      if (vel > tr.peakV) tr.peakV = vel; tr.maxE = Math.max(tr.maxE, est);
+      if (tr.onset != null && est > 20 && tr.peakV > 10 && vel < CFG.vstop) {
+        tr.stop = clock; tr.estStop = est; tr.dispStop = tr.vision ? tr.gain * angleAt(clock - tr.delay) : null;
+        if (!learning()) tr.blankT = clock;
+        const d = (tr.stop - tr.onset) / 1000;
+        if (d < CFG.tmin) { invalid('too_fast'); note = 'もう少しゆっくり曲げてください'; } else if (d > CFG.tmax) { invalid('too_slow'); note = 'もう少し速く曲げてください'; }
+        go('hold');
+      } else if (since() > 10) { invalid(tr.onset == null ? 'no_start' : 'timeout'); note = '高い音が鳴ったら、一息で曲げてください'; beep(440); go('return'); }
+      break; }
+    case 'hold':
+      tr.maxE = Math.max(tr.maxE, est);
+      if (since() <= .5) { tr.sum += est; tr.n++; if (Math.abs(est - tr.estStop) > 4) { invalid('moved_after_stop'); note = '止まったら、そのまま動かずにいてください'; } }
+      if (since() >= 1) { beep(440); go('return'); }
+      break;
+    case 'return': tr.maxE = Math.max(tr.maxE, est); if (est < 8 && since() > .3) { const r = tr.reason; finishTrial(); if (r === 'over_limit') { tr = null; go('pause'); } else nextTrial(); } break;
+  }
+  // what is on the monitor in this frame
+  if (tr && tr.vision && (st === 'move' || (learning() && st === 'hold'))) disp = tr.gain * angleAt(clock - tr.delay);
+  if (['sync', 'syncEnd', 'ready', 'move', 'hold', 'return'].includes(st)) log('frame');
+}
+function draw() {
+  const n = `${nDone}/${nTests}`, s = segs[segI];
+  switch (st) {
+    case 'intro': {
+      const cue = calib ? '［トリガー］で開始' : 'まっすぐ立って［A］';
+      if (s.kind === 'learn') screen('練習', ['高い音が鳴ったら、オレンジの線に体が重なるまで一息で前に曲げ、止まります。', 'その姿勢を体で覚えてください。低い音が鳴ったら戻ります。'], cue);
+      else if (segI === 1) screen('本番', ['線は出ません。高い音が鳴ったら、覚えた姿勢まで一息で曲げて止まります。', '止まると画面が消えます。低い音が鳴るまで、そのまま動かないでください。'], cue);
+      else screen('休憩', [`${n} 回 終わりました。少し休んでください。`, '最初の2回は、線を見ながら姿勢を確認します。'.replace('2', CFG.nrelearn), '腰の痛みや気分の悪さがあれば、教えてください。'], cue);
+      break; }
+    case 'pause': screen('一時停止', ['まっすぐ立ち、［A］を押してから再開します。'], calib ? '［トリガー］で再開' : 'まっすぐ立って［A］'); break;
+    case 'sync': case 'syncEnd': since() < 4 ? screen('3回うなずいてください', [], '') : blank('まっすぐ立ってください'); break;
+    case 'ready': blank(clock - stT > 4000 ? 'まっすぐ立って止まってください' : ''); break;
+    case 'move': case 'hold': disp == null ? blank() : posture(disp, learning() ? CFG.target : null); break;
+    case 'return': blank(note || 'ゆっくり戻ってください'); break;
+    case 'done': screen('終了しました', ['おつかれさまでした。', 'ヘッドセットを外してください。'], ''); break;
+    default: posture(num('target', 50), num('target', 50));
+  }
+}
+
+// ---------- storage (IndexedDB: a full session is too large for localStorage) ----------
+const DB = new Promise(res => { try { const r = indexedDB.open('trunkgain_delay', 1); r.onupgradeneeded = () => { r.result.createObjectStore('chunk', { autoIncrement: true }).createIndex('sid', 'sid'); }; r.onsuccess = () => res(r.result); r.onerror = () => res(null); } catch (e) { res(null); } });
+let saveErr = false;
+async function flush() {
+  const chunk = { sid, meta: META, log: LOG.slice(logFlushed), tr: TR.slice(flush.tr || 0) }; logFlushed = LOG.length; flush.tr = TR.length;
+  const db = await DB; const bad = () => { if (!saveErr) { saveErr = true; status('注意：端末への自動保存に失敗しています。終了後、ページを閉じる前に必ずCSVを保存してください。'); } };
+  if (!db) return bad();
+  try { const x = db.transaction('chunk', 'readwrite'); x.objectStore('chunk').add(chunk); x.onerror = x.onabort = bad; } catch (e) { bad(); }
+}
+async function listSaved() {
+  const db = await DB; if (!db) return; const keys = new Set();
+  await new Promise(r => { const q = db.transaction('chunk').objectStore('chunk').index('sid').openKeyCursor(null, 'nextunique'); q.onsuccess = () => { const c = q.result; if (!c) return r(); keys.add(c.key); c.continue(); }; q.onerror = r; });
+  $('saved').innerHTML = ''; [...keys].sort().reverse().forEach(k => { const o = document.createElement('option'); o.value = k; o.textContent = k.replace('_', '　'); $('saved').append(o); });
+}
+
+// ---------- quick check of w from the app angle ----------
+function calcW(rows, target) {
+  const I = k => TCOL.indexOf(k), g = {}; rows.filter(r => r[I('kind')] === 'test' && +r[I('valid')] && +r[I('vision')]).forEach(r => (g[r[I('delay_ms')]] ??= []).push([target * (1 / +r[I('gain')] - 1), +r[I('est_final')]]));
+  return Object.entries(g).sort((a, b) => a[0] - b[0]).map(([d, p]) => { const n = p.length, mx = p.reduce((s, q) => s + q[0], 0) / n, my = p.reduce((s, q) => s + q[1], 0) / n, sxx = p.reduce((s, q) => s + (q[0] - mx) ** 2, 0); return { d: +d, n, w: sxx ? p.reduce((s, q) => s + (q[0] - mx) * (q[1] - my), 0) / sxx : NaN }; });
+}
+function showResult() {
+  const m = META.match(/target=([\d.]+)/), I = k => TCOL.indexOf(k), te = TR.filter(r => r[I('kind')] === 'test'), bad = {};
+  te.filter(r => !+r[I('valid')]).forEach(r => bad[r[I('reason')]] = (bad[r[I('reason')]] || 0) + 1);
+  $('result').textContent = `${META.includes('SIMULATION') ? '【試運転のデータ】\n' : ''}本試行：有効 ${te.filter(r => +r[I('valid')]).length} 回、無効 ${te.filter(r => !+r[I('valid')]).length} 回 ${Object.entries(bad).map(([k, v]) => k + '=' + v).join('、')}\n視覚依存度w（アプリの推定角による確認用。主解析はIMUの角度で行う）\n` +
+    calcW(TR, m ? +m[1] : 50).map(o => `　追加遅延 ${o.d} ms：w = ${o.w.toFixed(2)}（${o.n}回）`).join('\n');
+}
+
+// ---------- start ----------
+function begin(sim) {
+  CFG = readCfg(); const e = checkCfg(CFG); if (e) { status(e); return false; }
+  segs = buildPlan(CFG); nTests = segs.flatMap(s => s.trials).filter(t => t.kind === 'test').length; nDone = 0; segI = 0; LOG = []; TR = []; logFlushed = 0; flush.tr = 0; saveErr = false; $('result').textContent = '';
+  sid = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '_' + CFG.pid + (sim ? '_試運転' : '');
+  META = `# app=${APP}; ${sim ? 'SIMULATION; ' : ''}participant=${CFG.pid}; target=${CFG.target}; gains=${CFG.gains.join('/')}; reps=${CFG.greps.join('/')}; delays=${CFG.delays.join('/')}; blocks=${CFG.blocks}; nv_per_half=${CFG.nv}; learn=${CFG.nlearn}; relearn=${CFG.nrelearn}; vstop=${CFG.vstop}; tmin=${CFG.tmin}; tmax=${CFG.tmax}; limit=${CFG.amax}; maxredo=${CFG.maxredo}; plain=${CFG.plain}; monitor=${CFG.mon}; trochanter_cm=${CFG.troch || 'NA'}; hip_ratio=${CFG.hipr}`;
+  t0 = clock; log('session_start'); openSet(); return true;
+}
+const unfinished = () => !['idle', 'done'].includes(st) && !SIM;
+$('enter').onclick = async () => {
+  if (SIM) { status('試運転中です。終わるまでお待ちください。'); return; }
+  const err0 = checkCfg(readCfg()); if (err0) { status(err0); return; }
+  if (!navigator.xr || !(await navigator.xr.isSessionSupported('immersive-vr').catch(() => false))) { status('このブラウザではVRを開始できません。Quest 3 のブラウザ（HTTPSのページ）で開いてください。'); return; }
+  const resume = unfinished() && confirm('中断した記録があります。続きから再開しますか？\n（キャンセル：最初から新しく始める）');
+  AC ??= new (window.AudioContext || window.webkitAudioContext)(); AC.resume();
+  let session;
+  try { session = await navigator.xr.requestSession('immersive-vr', { requiredFeatures: ['local-floor'] }); await renderer.xr.setSession(session); }
+  catch (e) { status('VRの開始に失敗しました：' + e.message); return; }
+  clock = performance.now(); applyDisplay();
+  if (resume) { calib = null; log('session_resume'); go(st === 'intro' ? 'intro' : 'pause'); } else if (!begin(false)) { session.end(); return; }
+  session.addEventListener('visibilitychange', () => { if (session.visibilityState !== 'visible') { log('xr_' + session.visibilityState); if (['ready', 'move', 'hold', 'return', 'sync'].includes(st)) { pause(); calib = null; } } });
+  status(`実行中：${CFG.pid}`);
+  session.addEventListener('end', () => {
+    if (tr) pause(); log('session_end'); flush().then(listSaved); applyDisplay(); showResult();
+    status(st === 'done' ? '終了しました。CSVを2種類とも保存してください。' : '途中で終了しました。ページを閉じずに「VRを開始」を押すと、続きから再開できます。');
+  });
+};
+
+// ---------- controller ----------
+const prev = {};
+function readButtons() {
+  const out = {}, s = renderer.xr.getSession(); if (!s) return out;
+  for (const src of s.inputSources) { if (src.handedness !== 'right' || !src.gamepad) continue;
+    for (const [k, i] of [['T', 0], ['A', 4], ['B', 5]]) { const now = !!src.gamepad.buttons[i]?.pressed; if (now && !prev[i]) out[k] = true; prev[i] = now; } }
+  return out;
+}
+
+// ---------- dry run: a scripted participant, to check the flow and the CSV without a headset ----------
+$('simrun').onclick = () => {
+  if (renderer.xr.isPresenting) return;
+  if (SIM) { SIM = null; tr = null; st = 'idle'; status('試運転を中止しました。'); $('simrun').textContent = '試運転（VRなし・自動）'; return; }
+  if (unfinished() && !confirm('中断した記録の続きは再開できなくなります。試運転を始めますか？')) return;
+  SIM = { a: 0, from: 0, to: 0, s: 0, d: 1, seen: '', rnd: mulberry32(12345), press: 0 }; clock = 0;
+  if (!begin(true)) { SIM = null; return; } $('simrun').textContent = '試運転を中止'; status('試運転中（約30倍速）…');
+};
+function simStep() {
+  const S = SIM, btn = {}, gauss = () => Math.sqrt(-2 * Math.log(1 - S.rnd())) * Math.cos(2 * Math.PI * S.rnd());
+  const move = (to, wait, d) => { S.from = S.a; S.to = to; S.s = clock + wait * 1000; S.d = d * 1000; };
+  if (S.seen !== st + stT) { S.seen = st + stT;
+    if (st === 'move') { const w = .5 - .2 * tr.delay / 400; move(CFG.target * (1 + (tr.vision && !learning() ? w * (1 / tr.gain - 1) : 0)) + gauss() * 3, .35, S.rnd() < .06 ? 1.2 : 2.6 + gauss() * .2); }
+    if (st === 'return') move(0, .3, 1.8); }
+  if ((st === 'intro' || st === 'pause') && since() > .5) { if (!calib) btn.A = true; else btn.T = true; }
+  const u = Math.min(1, Math.max(0, (clock - S.s) / S.d)); S.a = S.from + (S.to - S.from) * (10 * u ** 3 - 15 * u ** 4 + 6 * u ** 5);
+  const hip = CFG.troch > 0 ? CFG.troch / 100 : CFG.hipr * 1.71, L = 1.6 - hip, r = THREE.MathUtils.degToRad(S.a);
+  pose = { x: 0, y: hip + L * Math.cos(r), z: -L * Math.sin(r), yaw: 0, pitch: -S.a + (st.startsWith('sync') && since() < 4 ? 12 * Math.sin(since() * 5) : 0) };
+  return btn;
+}
+
+// ---------- loop ----------
+let loopErr = false; const eul = new THREE.Euler(), qt = new THREE.Quaternion();
+renderer.setAnimationLoop((time, frame) => { try {
+  if (renderer.xr.isPresenting && frame) {
+    const vp = frame.getViewerPose(renderer.xr.getReferenceSpace()); 
+    const now = Math.abs(time - performance.now()) < 1000 ? time : performance.now();
+    const btn = readButtons();
+    if (vp && !vp.emulatedPosition) { clock = Math.max(now, clock); const p = vp.transform.position, o = vp.transform.orientation; eul.setFromQuaternion(qt.set(o.x, o.y, o.z, o.w), 'YXZ'); pose = { x: p.x, y: p.y, z: p.z, yaw: eul.y, pitch: THREE.MathUtils.radToDeg(eul.x) }; step(btn); }
+    else if (['ready', 'move', 'hold', 'return'].includes(st)) { log('tracking_lost'); pause(); calib = null; }
+    draw();
+  } else if (SIM) {
+    for (let i = 0; i < 36 && st !== 'done'; i++) { clock += 1000 / 72; step(simStep()); }
+    draw(); if (st === 'done') { SIM = null; $('simrun').textContent = '試運転（VRなし・自動）'; status('試運転が終わりました。CSVの形式を確認できます。'); listSaved(); }
+  } else draw();
+  renderer.render(scene, camera);
+} catch (e) { if (!loopErr) { loopErr = true; status('エラー：' + e.message); console.error(e); } } });
+
+// ---------- export ----------
+const cell = v => /[",\n]/.test(v) ? '"' + String(v).replace(/"/g, '""') + '"' : v;
+function download(lines, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv' })); a.download = name; a.click(); }
+$('dl').onclick = () => LOG.length ? download([META, HEAD.join(','), ...LOG], `trunkgain_${sid}_frames.csv`) : status('記録がありません。');
+$('dl2').onclick = () => TR.length ? download([META, TCOL.join(','), ...TR.map(r => r.map(cell).join(','))], `trunkgain_${sid}_trials.csv`) : status('記録がありません。');
+$('restore').onclick = async () => {
+  const k = $('saved').value; if (!k) { status('保存された記録はありません。'); return; }
+  if (SIM || (unfinished() && !confirm('中断した記録の続きは再開できなくなります。読み込みますか？'))) return;
+  const db = await DB, rows = await new Promise(r => { const q = db.transaction('chunk').objectStore('chunk').index('sid').getAll(k); q.onsuccess = () => r(q.result); q.onerror = () => r([]); });
+  LOG = rows.flatMap(x => x.log); TR = rows.flatMap(x => x.tr); META = rows[0]?.meta || ''; sid = k; st = 'idle'; tr = null; showResult(); status(`読み込みました（${k}、${TR.length}試行）。CSVで保存できます。`);
+};
+window.addEventListener('beforeunload', e => { if (unfinished()) e.preventDefault(); });
+
+applyDisplay(); showPlan(); listSaved();
+status('準備完了。Quest 3 で「VRを開始」を押してください。');
+</script>
+</body>
+</html>
